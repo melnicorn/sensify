@@ -36,22 +36,75 @@ const telegram: ChannelDriver = {
   },
 }
 
+const PESKYBIRD_API = 'https://peskybird.app/api/v1'
+
+interface PeskyBirdError {
+  code: string
+  message: string
+  details?: { reason?: string }
+}
+
+async function peskybirdError(res: Response): Promise<PeskyBirdError> {
+  const text = await res.text().catch(() => '')
+  try {
+    const parsed = JSON.parse(text) as { error?: PeskyBirdError }
+    if (parsed.error?.code) return parsed.error
+  } catch {
+    // not JSON; fall through
+  }
+  return { code: `http_${res.status}`, message: text.slice(0, 200) || res.statusText }
+}
+
+function peskybirdFailure(err: PeskyBirdError): Error {
+  return new Error(`PeskyBird ${err.code}: ${err.message}`)
+}
+
 const peskybird: ChannelDriver = {
   async send(config, message) {
-    const res = await fetch('https://peskybird.app/api/push/messages', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${config.appToken}` },
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
-      body: JSON.stringify({ topic: config.topic, title: message.title, body: message.text }),
+    const headers = { 'content-type': 'application/json', authorization: `Bearer ${config.appToken}` }
+    const payload = JSON.stringify({
+      topic: config.topic,
+      title: message.title.slice(0, 256),
+      body: (message.text || message.title).slice(0, 2048),
     })
-    if (!res.ok) {
-      const body = await res.text().catch(() => '')
-      throw new Error(`PeskyBird HTTP ${res.status}: ${body.slice(0, 200)}`)
+    // Fresh key per send attempt: a replay of the same request returns the
+    // first result instead of notifying twice. The post-create resend gets a
+    // new key so it isn't answered with the cached unknown_topic failure.
+    const sendOnce = () =>
+      fetch(`${PESKYBIRD_API}/messages`, {
+        method: 'POST',
+        headers: { ...headers, 'idempotency-key': crypto.randomUUID() },
+        signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+        body: payload,
+      })
+
+    let res = await sendOnce()
+    if (res.ok) return
+    const err = await peskybirdError(res)
+    if (err.code !== 'not_found' || err.details?.reason !== 'unknown_topic') throw peskybirdFailure(err)
+
+    // Sends never create topics; try creating it once (idempotent), then resend.
+    const created = await fetch(`${PESKYBIRD_API}/topics`, {
+      method: 'POST',
+      headers,
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+      body: JSON.stringify({ name: config.topic }),
+    })
+    if (!created.ok) {
+      const createErr = await peskybirdError(created)
+      if (createErr.code === 'forbidden') {
+        throw new Error(
+          `PeskyBird topic '${config.topic}' doesn't exist — create it in the PeskyBird dashboard or give the token topics:create`,
+        )
+      }
+      throw peskybirdFailure(createErr)
     }
+    res = await sendOnce()
+    if (!res.ok) throw peskybirdFailure(await peskybirdError(res))
   },
 }
 
-const DRIVERS: Record<ChannelType, ChannelDriver> = { telegram, peskybird }
+export const DRIVERS: Record<ChannelType, ChannelDriver> = { telegram, peskybird }
 
 /** Deliver to one channel, recording the outcome for the admin UI. Throws on
  *  failure so callers can aggregate. */
